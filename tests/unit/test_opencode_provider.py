@@ -12,8 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
-import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -93,140 +91,99 @@ class TestPing:
 # --- generate ------------------------------------------------------------------
 
 
+class _FakeChatModel:
+    def __init__(self, content: str = "ok") -> None:
+        self._content = content
+        self.invocations: list[list] = []
+
+    async def ainvoke(self, messages):
+        self.invocations.append(messages)
+        return SimpleNamespace(content=self._content)
+
+
 class TestGenerate:
-    def _client(self, monkeypatch, resp=None, settings=None):
+    def _client(self, monkeypatch, content: str = "ok"):
         monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
         monkeypatch.delenv("LANGCHAIN_API_KEY", raising=False)
-        client = OpenCodeClient(settings or _settings())
-        post = AsyncMock(return_value=resp or _resp())
-        monkeypatch.setattr(client._http, "post", post)
-        return client, post
+        client = OpenCodeClient(_settings())
+        fake = _FakeChatModel(content)
+        calls: list[tuple] = []
+
+        def _get_model(temperature=None, max_tokens=None):
+            calls.append((temperature, max_tokens))
+            return fake
+
+        monkeypatch.setattr(client, "_get_model", _get_model)
+        return client, fake, calls
 
     def test_returns_content(self, monkeypatch) -> None:
-        client, _ = self._client(monkeypatch)
+        client, _, _ = self._client(monkeypatch)
         out = asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
         assert out == "ok"
 
-    def test_payload_shape(self, monkeypatch) -> None:
-        client, post = self._client(monkeypatch)
-        asyncio.run(client.generate(
-            [{"role": "user", "content": "hi"}], temperature=0.7, max_tokens=256,
-        ))
-        payload = post.await_args.kwargs["json"]
-        assert payload["model"] == "space-bunny-free"
-        assert payload["stream"] is False
-        assert payload["temperature"] == 0.7
-        assert payload["max_tokens"] == 1024
-
-    def test_posts_to_chat_completions(self, monkeypatch) -> None:
-        client, post = self._client(monkeypatch)
-        asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
-        assert post.await_args.args[0] == "/chat/completions"
-
-    def test_no_optional_keys_without_kwargs(self, monkeypatch) -> None:
-        client, post = self._client(monkeypatch)
-        asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
-        payload = post.await_args.kwargs["json"]
-        assert "temperature" not in payload
-        assert "max_tokens" not in payload
-
-    def test_extra_kwargs_passthrough(self, monkeypatch) -> None:
-        client, post = self._client(monkeypatch)
-        asyncio.run(client.generate([{"role": "user", "content": "hi"}], format="json"))
-        assert post.await_args.kwargs["json"]["format"] == "json"
-
-    def test_insufficient_funds_error_is_actionable(self, monkeypatch) -> None:
-        """402 от Zen должен превращаться в понятный RuntimeError, не в JSONDecodeError."""
-        client, _ = self._client(monkeypatch, resp=_resp(
-            402, {"error": {"type": "server_error", "message": "Insufficient account funds"}},
-        ))
-        with pytest.raises(RuntimeError, match="402") as exc:
-            asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
-        assert "Insufficient account funds" in str(exc.value)
-        assert "средств" in str(exc.value)
-
-    def test_free_tier_403_hint(self, monkeypatch) -> None:
-        client, _ = self._client(monkeypatch, resp=_resp(
-            403, {"error": {"message": "OpenCode's free tier can only be used from within OpenCode"}},
-        ))
-        with pytest.raises(RuntimeError, match="403") as exc:
-            asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
-        assert "free-tier" in str(exc.value)
-
-    def test_bad_key_401_hint(self, monkeypatch) -> None:
-        client, _ = self._client(monkeypatch, resp=_resp(401, {"error": {"message": "invalid key"}}))
-        with pytest.raises(RuntimeError, match="OPENCODE_KEY"):
-            asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
-
-    def test_non_json_200_points_to_url(self, monkeypatch) -> None:
-        """Раньше здесь был JSONDecodeError; теперь подсказка про OPENCODE_URL."""
-        client, _ = self._client(
-            monkeypatch, resp=_resp(200, None, text="Not Found", json_raises=True),
+    def test_forwards_sampling_params(self, monkeypatch) -> None:
+        client, _, calls = self._client(monkeypatch)
+        asyncio.run(
+            client.generate(
+                [{"role": "user", "content": "hi"}], temperature=0.7, max_tokens=256
+            )
         )
-        with pytest.raises(RuntimeError, match="OPENCODE_URL"):
-            asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
+        assert calls == [(0.7, 256)]
 
-    def test_unexpected_structure_is_wrapped(self, monkeypatch) -> None:
-        client, _ = self._client(monkeypatch, resp=_resp(200, {"unexpected": True}))
-        with pytest.raises(RuntimeError, match="неожиданная структура"):
-            asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
+    def test_converts_roles_to_langchain_messages(self, monkeypatch) -> None:
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        client, fake, _ = self._client(monkeypatch)
+        asyncio.run(
+            client.generate(
+                [
+                    {"role": "system", "content": "s"},
+                    {"role": "user", "content": "u"},
+                ]
+            )
+        )
+        sent = fake.invocations[0]
+        assert isinstance(sent[0], SystemMessage)
+        assert isinstance(sent[1], HumanMessage)
 
     def test_empty_content_is_actionable_not_silent(self, monkeypatch) -> None:
-        client, _ = self._client(monkeypatch, resp=_resp(200, {
-            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
-        }))
+        client, _, _ = self._client(monkeypatch, content="")
         with pytest.raises(RuntimeError, match="пустой ответ"):
             asyncio.run(client.generate([{"role": "user", "content": "hi"}], max_tokens=256))
 
     def test_whitespace_content_is_actionable(self, monkeypatch) -> None:
-        client, _ = self._client(monkeypatch, resp=_resp(200, {
-            "choices": [{"message": {"content": "   "}, "finish_reason": "stop"}],
-        }))
+        client, _, _ = self._client(monkeypatch, content="   ")
         with pytest.raises(RuntimeError, match="пустой ответ"):
             asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
 
-    def test_reasoning_effort_sent_in_payload(self, monkeypatch) -> None:
-        client, post = self._client(monkeypatch)
-        asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
-        assert post.await_args.kwargs["json"]["reasoning_effort"] == "low"
+    def test_reasoning_rejection_retries_without_param(self, monkeypatch) -> None:
+        """Модель, отвергшая reasoning_effort, повторяется без параметра."""
+        client = OpenCodeClient(_settings(opencode_reasoning_effort="low"))
+        reasoning_flags: list[str] = []
 
-    def test_reasoning_effort_omitted_when_blank(self, monkeypatch) -> None:
-        client, post = self._client(
-            monkeypatch, settings=_settings(opencode_reasoning_effort="")
-        )
-        asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
-        assert "reasoning_effort" not in post.await_args.kwargs["json"]
+        class FlakyModel:
+            def __init__(self, reasoning: str) -> None:
+                self._reasoning = reasoning
 
-    def test_reasoning_effort_400_retries_without_param(self, monkeypatch) -> None:
-        rejected = _resp(400, {"error": {
-            "message": "invalid_request_error: invalid reasoning_effort value",
-        }})
-        post = AsyncMock(side_effect=[rejected, _resp()])
-        client = OpenCodeClient(_settings())
-        monkeypatch.setattr(client._http, "post", post)
-        assert asyncio.run(client.generate([{"role": "user", "content": "hi"}])) == "ok"
-        assert post.await_count == 2
-        assert "reasoning_effort" not in post.await_args.kwargs["json"]
+            async def ainvoke(self, messages):
+                if self._reasoning:
+                    raise RuntimeError("400 invalid reasoning_effort value")
+                return SimpleNamespace(content="ok")
 
-    def test_other_400_is_not_retried(self, monkeypatch) -> None:
-        client, post = self._client(monkeypatch, resp=_resp(400, {
-            "error": {"message": "context length exceeded"},
-        }))
-        with pytest.raises(RuntimeError, match="HTTP 400"):
-            asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
-        assert post.await_count == 1
+        def _get_model(temperature=None, max_tokens=None):
+            reasoning_flags.append(client._reasoning_effort)
+            return FlakyModel(client._reasoning_effort)
 
-    def test_large_max_tokens_not_clamped_down(self, monkeypatch) -> None:
-        client, post = self._client(monkeypatch)
-        asyncio.run(client.generate(
-            [{"role": "user", "content": "hi"}], max_tokens=4096,
-        ))
-        assert post.await_args.kwargs["json"]["max_tokens"] == 4096
+        monkeypatch.setattr(client, "_get_model", _get_model)
+        out = asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
+        assert out == "ok"
+        assert reasoning_flags == ["low", ""]
 
     def test_tracing_context_used(self, monkeypatch) -> None:
         monkeypatch.setenv("LANGSMITH_API_KEY", "sk-test")
+        monkeypatch.setenv("LANGSMITH_TRACING", "false")
         client = OpenCodeClient(_settings(langsmith_tracing=True))
-        monkeypatch.setattr(client._http, "post", AsyncMock(return_value=_resp()))
+        monkeypatch.setattr(client, "_get_model", lambda *a, **k: _FakeChatModel("ok"))
         with patch("langsmith.tracing_context") as mock_trace:
             mock_trace.return_value.__enter__ = lambda s: s
             mock_trace.return_value.__exit__ = lambda s, *exc: None
@@ -235,6 +192,62 @@ class TestGenerate:
                 metadata={"feature": "chat"}, tags=["answer"],
             ))
             assert mock_trace.called
+
+
+class TestModelConstruction:
+    """Проверки того, как из настроек собирается ChatOpenAI-клиент."""
+
+    def _capture(self, monkeypatch):
+        captured: dict = {}
+
+        class FakeChat:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        monkeypatch.setattr("langchain_openai.ChatOpenAI", FakeChat)
+        return captured
+
+    def test_model_kwargs(self, monkeypatch) -> None:
+        captured = self._capture(monkeypatch)
+        OpenCodeClient(_settings())._get_model(0.7, 256)
+        assert captured["model"] == "space-bunny-free"
+        assert captured["base_url"] == "https://opencode.ai/zen/v1"
+        assert captured["api_key"] == "oc_sk_test"
+        assert captured["temperature"] == 0.7
+        assert captured["model_kwargs"]["max_tokens"] == 1024
+        assert captured["reasoning_effort"] == "low"
+
+    def test_large_max_tokens_not_clamped_down(self, monkeypatch) -> None:
+        captured = self._capture(monkeypatch)
+        OpenCodeClient(_settings())._get_model(None, 4096)
+        assert captured["model_kwargs"]["max_tokens"] == 4096
+
+    def test_no_optional_keys_without_kwargs(self, monkeypatch) -> None:
+        captured = self._capture(monkeypatch)
+        OpenCodeClient(_settings())._get_model(None, None)
+        assert "temperature" not in captured
+        assert captured["model_kwargs"]["max_tokens"] == 1024
+
+    def test_reasoning_effort_omitted_when_blank(self, monkeypatch) -> None:
+        captured = self._capture(monkeypatch)
+        OpenCodeClient(_settings(opencode_reasoning_effort=""))._get_model(None, None)
+        assert "reasoning_effort" not in captured
+
+    def test_model_cached_by_sampling_params(self, monkeypatch) -> None:
+        created: list[dict] = []
+
+        class FakeChat:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+
+        monkeypatch.setattr("langchain_openai.ChatOpenAI", FakeChat)
+        client = OpenCodeClient(_settings())
+        first = client._get_model(0.7, 256)
+        second = client._get_model(0.7, 256)
+        third = client._get_model(0.2, 256)
+        assert first is second
+        assert first is not third
+        assert len(created) == 2
 
 
 # --- generate_structured -------------------------------------------------------
@@ -248,44 +261,63 @@ class _FakeChain:
         return self._result
 
 
-class TestGenerateStructured:
-    def _fake_module(self, monkeypatch):
-        fake_chat = AsyncMock()
-        mod = types.ModuleType("langchain_openai")
-        mod.ChatOpenAI = lambda *a, **k: fake_chat
-        monkeypatch.setitem(sys.modules, "langchain_openai", mod)
-        return fake_chat
+class _StructuredModel:
+    def __init__(self, chain):
+        self._chain = chain
+        self.schema = None
+        self.method = None
 
-    def test_chain_cached_by_schema(self, monkeypatch) -> None:
+    def with_structured_output(self, schema, method=None):
+        self.schema = schema
+        self.method = method
+        return self._chain
+
+
+class TestGenerateStructured:
+    def _client(self, monkeypatch, chain):
+        monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
+        monkeypatch.delenv("LANGCHAIN_API_KEY", raising=False)
         client = OpenCodeClient(_settings())
-        fake_chat = self._fake_module(monkeypatch)
-        fake_chat.with_structured_output.return_value = _FakeChain(None)
-        schema = object()
-        c1 = client._get_structured_chain(schema)
-        c2 = client._get_structured_chain(schema)
-        assert c1 is c2
-        assert fake_chat.with_structured_output.call_count == 1
+        model = _StructuredModel(chain)
+        monkeypatch.setattr(client, "_get_model", lambda *a, **k: model)
+        return client, model
 
     def test_returns_model_on_success(self, monkeypatch) -> None:
-        client = OpenCodeClient(_settings())
         expected = SimpleNamespace(score_percent=90)
-        monkeypatch.setattr(client, "_get_structured_chain", lambda s: _FakeChain(expected))
+        client, model = self._client(monkeypatch, _FakeChain(expected))
         out = asyncio.run(client.generate_structured(
             [{"role": "user", "content": "u"}], schema=object(), tags=["scoring"],
         ))
         assert out is expected
+        assert model.method == "json_schema"
 
     def test_returns_none_on_failure(self, monkeypatch) -> None:
-        client = OpenCodeClient(_settings())
-
         class Broken:
             async def ainvoke(self, messages):
                 raise RuntimeError("no model")
 
-        monkeypatch.setattr(client, "_get_structured_chain", lambda s: Broken())
+        client, _ = self._client(monkeypatch, Broken())
         assert asyncio.run(client.generate_structured(
             [{"role": "user", "content": "u"}], schema=object(),
         )) is None
+
+    def test_chain_cached_by_schema(self, monkeypatch) -> None:
+        schema = object()
+        count = 0
+
+        class CountingModel:
+            def with_structured_output(self, schema, method=None):
+                nonlocal count
+                count += 1
+                return _FakeChain(None)
+
+        client = OpenCodeClient(_settings())
+        monkeypatch.setattr(client, "_get_model", lambda *a, **k: CountingModel())
+        for _ in range(2):
+            asyncio.run(client.generate_structured(
+                [{"role": "user", "content": "u"}], schema=schema,
+            ))
+        assert count == 1
 
 
 # --- CompositeLLMClient --------------------------------------------------------

@@ -1,16 +1,15 @@
 import asyncio
-import json
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
+from src.core.structured import DesignScore
 from src.features.design.domain.graph import (
     build_design_graph,
     create_design_checkpointer,
     format_step_info,
     score_step,
 )
-from src.core.structured import DesignScore
 from src.features.design.domain.scenarios import Scenario, Step
 
 

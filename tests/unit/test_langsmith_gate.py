@@ -1,11 +1,11 @@
 import asyncio
-import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from src.core.langsmith import make_traced_generate, tracing_ready
+from src.core.structured import DesignScore, ScoreResult
 from src.features.chat.domain.services import run_chat
 from src.features.chat.providers.ollama import OllamaClient
 from src.features.design.domain.graph import Scenario, Step, score_step
@@ -93,7 +93,7 @@ def test_generate_untraced_calls_raw(monkeypatch):
     assert client._traced_generate is None
 
     raw = AsyncMock(return_value="ok")
-    monkeypatch.setattr(client, "_raw_generate", raw)
+    monkeypatch.setattr(client, "_langchain_generate", raw)
 
     async def run():
         return await client.generate(
@@ -149,15 +149,21 @@ def test_generate_traced_sets_context(monkeypatch):
 
 
 class _RecorderLLM:
-    """Фейк-LLM: отдаёт ответы по очереди и записывает kwargs generate-вызовов."""
+    """Фейк-LLM: отдаёт заскриптованные ответы и записывает kwargs вызовов."""
 
-    def __init__(self, answers: list[str]):
-        self._answers = list(answers)
+    def __init__(self, answers: list[str] | None = None, structured: list | None = None):
+        self._answers = list(answers or [])
+        self._structured = list(structured or [])
         self.call_kwargs: list[dict] = []
+        self.structured_kwargs: list[dict] = []
 
     async def generate(self, messages, **kwargs):
         self.call_kwargs.append(kwargs)
         return self._answers.pop(0)
+
+    async def generate_structured(self, messages, *, schema, **kwargs):
+        self.structured_kwargs.append(kwargs)
+        return self._structured.pop(0)
 
 
 def _chat_settings(tmp_path: Path) -> SimpleNamespace:
@@ -246,13 +252,13 @@ def test_design_score_step_metadata(monkeypatch):
         advanced_questions=[],
     )
     step = scenario.steps[0]
-    llm = _RecorderLLM([json.dumps({
-        "score_percent": 90,
-        "rubric": {"reqs": 90, "arch": 0, "data": 0, "scale": 0, "tradeoffs": 0},
-        "covered_points": ["a"],
-        "missed_points": [],
-        "techlead_explanation": "Хорошо.",
-    })])
+    llm = _RecorderLLM(structured=[DesignScore(
+        score_percent=90,
+        rubric={"reqs": 90, "arch": 0, "data": 0, "scale": 0, "tradeoffs": 0},
+        covered_points=["a"],
+        missed_points=[],
+        techlead_explanation="Хорошо.",
+    )])
 
     async def run():
         return await score_step(
@@ -270,7 +276,7 @@ def test_design_score_step_metadata(monkeypatch):
 
     res = asyncio.run(run())
     assert res.score_percent == 90
-    kwargs = llm.call_kwargs[0]
+    kwargs = llm.structured_kwargs[0]
     assert kwargs["tags"] == ["scoring"]
     assert kwargs["metadata"]["feature"] == "design"
     assert kwargs["metadata"]["scenario_id"] == "unit-sc"
@@ -282,12 +288,12 @@ def test_design_score_step_metadata(monkeypatch):
 
 
 def test_sobes_scoring_metadata():
-    llm = _RecorderLLM([json.dumps({
-        "score_percent": 60,
-        "covered_points": ["x"],
-        "missed_points": ["y"],
-        "techlead_explanation": "Частично.",
-    })])
+    llm = _RecorderLLM(structured=[ScoreResult(
+        score_percent=60,
+        covered_points=["x"],
+        missed_points=["y"],
+        techlead_explanation="Частично.",
+    )])
 
     async def run():
         return await score_free_answer(
@@ -302,7 +308,7 @@ def test_sobes_scoring_metadata():
 
     percent, counted, *_ = asyncio.run(run())
     assert (percent, counted) == (60, True)
-    kwargs = llm.call_kwargs[0]
+    kwargs = llm.structured_kwargs[0]
     assert kwargs["tags"] == ["scoring"]
     assert kwargs["metadata"]["feature"] == "sobes"
     assert kwargs["metadata"]["session_id"] == "sX"

@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from src.core.structured import ClassificationBatch, ClassificationRow, ScoreResult
 
 from backend.src.main import app
 
@@ -21,39 +22,28 @@ class DummyLLM:
         return True
 
     async def generate(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
-        system = messages[0]["content"].lower() if messages else ""
-        user = messages[-1]["content"] if messages else ""
+        return "dummy"
 
-        # Classification
-        if "классификатор" in system or "классифицируй" in system:
+    async def generate_structured(self, messages: list[dict[str, str]], *, schema: Any, **kwargs: Any) -> Any:
+        if schema is ClassificationBatch:
+            user = messages[-1]["content"] if messages else ""
             m = re.search(r"(\[.*\])", user, re.S)
-            arr = []
-            if m:
-                try:
-                    arr = json.loads(m.group(1))
-                except Exception:
-                    arr = []
-            out = []
-            for it in arr:
-                out.append(
-                    {
-                        "number": it.get("number", 0),
-                        "topic": "python",
-                        "level": "middle",
-                        "difficulty_score": 0.3,
-                    }
-                )
-            return json.dumps(out, ensure_ascii=False)
+            try:
+                arr = json.loads(m.group(1)) if m else []
+            except Exception:
+                arr = []
+            return ClassificationBatch(
+                items=[
+                    ClassificationRow(topic="python", level="middle", difficulty_score=0.3)
+                    for _ in arr
+                ]
+            )
 
-        # Scoring
-        return json.dumps(
-            {
-                "score_percent": 75,
-                "covered_points": ["ключ 1", "ключ 2"],
-                "missed_points": ["деталь"],
-                "techlead_explanation": "Хороший ответ.",
-            },
-            ensure_ascii=False,
+        return ScoreResult(
+            score_percent=75,
+            covered_points=["ключ 1", "ключ 2"],
+            missed_points=["деталь"],
+            techlead_explanation="Хороший ответ.",
         )
 
     async def embed(self, texts: list[str]) -> list[list[float]]:

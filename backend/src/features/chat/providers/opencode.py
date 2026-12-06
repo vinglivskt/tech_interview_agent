@@ -28,8 +28,10 @@ class OpenCodeClient:
             timeout=self._timeout,
             headers={"Authorization": f"Bearer {self._api_key}"} if self._api_key else {},
         )
-        self._models: dict[tuple[float | None, int | None], Any] = {}
-        self._structured_chains: dict[tuple[int, float | None, int | None], tuple[Any, Any]] = {}
+        self._models: dict[tuple[float | None, int | None, str], Any] = {}
+        self._structured_chains: dict[
+            tuple[int, float | None, int | None, str], tuple[Any, Any]
+        ] = {}
         self._traced_generate = make_traced_generate(
             self._langchain_generate,
             settings=settings,
@@ -69,7 +71,7 @@ class OpenCodeClient:
         return converted
 
     def _get_model(self, temperature: float | None, max_tokens: int | None) -> Any:
-        key = (temperature, max_tokens)
+        key = (temperature, max_tokens, self._reasoning_effort)
         if key not in self._models:
             from langchain_openai import ChatOpenAI
 
@@ -91,6 +93,34 @@ class OpenCodeClient:
         return self._models[key]
 
     @staticmethod
+    def _rejects_reasoning(exc: Exception) -> bool:
+        """True, если провайдер отверг запрос именно из-за reasoning_effort."""
+        text = str(exc).lower()
+        return "reasoning_effort" in text and any(
+            marker in text for marker in ("invalid", "unsupported", "unrecognized", "unknown")
+        )
+
+    async def _invoke_with_reasoning_fallback(
+        self,
+        temperature: float | None,
+        max_tokens: int | None,
+        invoke: Any,
+    ) -> Any:
+        """Вызывает модель и один раз повторяет без reasoning_effort при отказе."""
+        try:
+            return await invoke(self._get_model(temperature, max_tokens))
+        except Exception as exc:
+            if self._reasoning_effort and self._rejects_reasoning(exc):
+                logger.info(
+                    "Модель %s не принимает reasoning_effort=%s — повторяю без него",
+                    self._model,
+                    self._reasoning_effort,
+                )
+                self._reasoning_effort = ""
+                return await invoke(self._get_model(temperature, max_tokens))
+            raise
+
+    @staticmethod
     def _content_text(message: Any) -> str:
         content = getattr(message, "content", "")
         if isinstance(content, str):
@@ -109,9 +139,12 @@ class OpenCodeClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> str:
-        result = await self._get_model(temperature, max_tokens).ainvoke(
-            self._to_chat_messages(messages)
-        )
+        converted = self._to_chat_messages(messages)
+
+        async def _invoke(model: Any) -> Any:
+            return await model.ainvoke(converted)
+
+        result = await self._invoke_with_reasoning_fallback(temperature, max_tokens, _invoke)
         content = self._content_text(result)
         if not content.strip():
             raise RuntimeError(
@@ -148,17 +181,25 @@ class OpenCodeClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> Any | None:
-        try:
-            key = (id(schema), temperature, max_tokens)
+        converted = self._to_chat_messages(messages)
+
+        def _chain_for(model: Any, reasoning: str) -> Any:
+            key = (id(schema), temperature, max_tokens, reasoning)
             cached = self._structured_chains.get(key)
             if cached is not None and cached[0] is schema:
-                chain = cached[1]
-            else:
-                chain = self._get_model(temperature, max_tokens).with_structured_output(
-                    schema, method="json_schema"
-                )
-                self._structured_chains[key] = (schema, chain)
-            return await chain.ainvoke(self._to_chat_messages(messages))
+                return cached[1]
+            chain = model.with_structured_output(schema, method="json_schema")
+            self._structured_chains[key] = (schema, chain)
+            return chain
+
+        async def _invoke(model: Any) -> Any:
+            chain = _chain_for(model, self._reasoning_effort)
+            return await chain.ainvoke(converted)
+
+        try:
+            return await self._invoke_with_reasoning_fallback(
+                temperature, max_tokens, _invoke
+            )
         except Exception:
             logger.warning("Структурный вывод OpenCode через LangChain не удался", exc_info=True)
             return None

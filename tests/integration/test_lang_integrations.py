@@ -25,14 +25,12 @@ from __future__ import annotations
 import json
 import re
 from contextlib import asynccontextmanager
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
-from backend.src.core.structured import ClassificationBatch
 from backend.src.main import app
 
 

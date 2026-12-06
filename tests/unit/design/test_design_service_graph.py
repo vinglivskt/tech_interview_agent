@@ -1,8 +1,8 @@
 import asyncio
-import json
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
+from src.core.structured import DesignScore
 from src.features.design.domain.services import DesignService, DesignSessionStore
 
 from tests.unit.design.conftest import FakeSessionMaker
@@ -27,16 +27,14 @@ class DummyLLM:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def generate(self, messages, **kwargs):
+    async def generate_structured(self, messages, *, schema, **kwargs):
         self.calls += 1
-        return json.dumps(
-            {
-                "score_percent": 80,
-                "rubric": {"reqs": 80, "arch": 80, "data": 80, "scale": 80, "tradeoffs": 80},
-                "covered_points": ["ключевой пункт"],
-                "missed_points": ["одна деталь"],
-                "techlead_explanation": "Корректное решение.",
-            }
+        return DesignScore(
+            score_percent=80,
+            rubric={"reqs": 80, "arch": 80, "data": 80, "scale": 80, "tradeoffs": 80},
+            covered_points=["ключевой пункт"],
+            missed_points=["одна деталь"],
+            techlead_explanation="Корректное решение.",
         )
 
 

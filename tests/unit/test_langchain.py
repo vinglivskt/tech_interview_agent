@@ -10,9 +10,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -82,8 +80,11 @@ class TestDesignScore:
             techlead_explanation="  Хорошо.  ",
         )
         assert obj.score_percent == 80
-        assert obj.to_legacy_tuple(600)[0:2] == (80, {"reqs": 90, "arch": 80, "data": 70, "scale": 60, "tradeoffs": 50})
-        assert obj.to_legacy_tuple(3)[4] == "Хор"
+        assert obj.to_scoring_tuple(600)[0:2] == (
+            80,
+            {"reqs": 90, "arch": 80, "data": 70, "scale": 60, "tradeoffs": 50},
+        )
+        assert obj.to_scoring_tuple(3)[4] == "Хор"
 
     def test_rubric_values_clamped(self) -> None:
         obj = DesignScore(rubric={"reqs": 200, "arch": -1, "data": 0, "scale": 0, "tradeoffs": 0})
@@ -102,42 +103,72 @@ class TestClassificationSchemas:
         assert ClassificationRow(level="junior", difficulty_score=-3).difficulty_score == 0.0
         assert ClassificationRow(topic=12).topic == "12"
 
-    def test_batch_type_adapter(self) -> None:
-        rows = ClassificationBatch.validate_python(
-            [{"topic": "python", "level": "middle", "difficulty_score": 0.7}]
+    def test_batch_wraps_rows(self) -> None:
+        batch = ClassificationBatch.model_validate(
+            {"items": [{"topic": "python", "level": "middle", "difficulty_score": 0.7}]}
         )
-        assert isinstance(rows, list)
-        assert rows[0].topic == "python"
-        assert rows[0].level == "middle"
+        assert isinstance(batch.items, list)
+        assert batch.items[0].topic == "python"
+        assert batch.items[0].level == "middle"
 
 
-# --- 1A: format="json" у generate --------------------------------------------
+# --- generate поверх ChatOllama ----------------------------------------------
 
 
-class TestFormatJsonPayload:
-    def _client(self, monkeypatch, resp_text: str = '{"message":{"content":"ok"}}'):
+class _FakeChatModel:
+    def __init__(self, content: str = "ok") -> None:
+        self._content = content
+        self.invocations: list[list] = []
+
+    async def ainvoke(self, messages):
+        self.invocations.append(messages)
+        return SimpleNamespace(content=self._content)
+
+
+class TestGenerate:
+    def _client(self, monkeypatch, content: str = "ok"):
         monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
         monkeypatch.delenv("LANGCHAIN_API_KEY", raising=False)
         client = OllamaClient(_settings())
-        resp = SimpleNamespace(status_code=200, json=lambda: json.loads(resp_text), raise_for_status=lambda: None)
-        post = AsyncMock(return_value=resp)
-        monkeypatch.setattr(client._http, "post", post)
-        return client, post
+        fake = _FakeChatModel(content)
+        calls: list[tuple] = []
 
-    async def _run(self, client, **kwargs):
-        return await client.generate([{"role": "user", "content": "hi"}], **kwargs)
+        def _get_chat_model(temperature=None, max_tokens=None):
+            calls.append((temperature, max_tokens))
+            return fake
 
-    def test_format_json_added_to_payload(self, monkeypatch) -> None:
-        client, post = self._client(monkeypatch)
-        asyncio.run(self._run(client, format="json", temperature=0.2))
-        payload = post.await_args.kwargs["json"]
-        assert payload["format"] == "json"
+        monkeypatch.setattr(client, "_get_chat_model", _get_chat_model)
+        return client, fake, calls
 
-    def test_no_format_without_kwarg(self, monkeypatch) -> None:
-        client, post = self._client(monkeypatch)
-        asyncio.run(self._run(client))
-        payload = post.await_args.kwargs["json"]
-        assert "format" not in payload
+    def test_returns_content(self, monkeypatch) -> None:
+        client, _, _ = self._client(monkeypatch, content="ответ")
+        out = asyncio.run(client.generate([{"role": "user", "content": "hi"}]))
+        assert out == "ответ"
+
+    def test_forwards_sampling_params(self, monkeypatch) -> None:
+        client, _, calls = self._client(monkeypatch)
+        asyncio.run(
+            client.generate(
+                [{"role": "user", "content": "hi"}], temperature=0.2, max_tokens=256
+            )
+        )
+        assert calls == [(0.2, 256)]
+
+    def test_converts_roles_to_langchain_messages(self, monkeypatch) -> None:
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        client, fake, _ = self._client(monkeypatch)
+        asyncio.run(
+            client.generate(
+                [
+                    {"role": "system", "content": "s"},
+                    {"role": "user", "content": "u"},
+                ]
+            )
+        )
+        sent = fake.invocations[0]
+        assert isinstance(sent[0], SystemMessage)
+        assert isinstance(sent[1], HumanMessage)
 
 
 # --- 1B: generate_structured на OllamaClient ---------------------------------
@@ -151,16 +182,30 @@ class _FakeChain:
         return self._result
 
 
+class _FakeStructuredModel:
+    def __init__(self, chain) -> None:
+        self._chain = chain
+        self.schema = None
+        self.method = None
+
+    def with_structured_output(self, schema, method=None):
+        self.schema = schema
+        self.method = method
+        return self._chain
+
+
 class TestGenerateStructured:
-    def _client(self, monkeypatch):
+    def _client(self, monkeypatch, chain):
         monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
         monkeypatch.delenv("LANGCHAIN_API_KEY", raising=False)
-        return OllamaClient(_settings())
+        client = OllamaClient(_settings())
+        model = _FakeStructuredModel(chain)
+        monkeypatch.setattr(client, "_get_chat_model", lambda *a, **k: model)
+        return client, model
 
     def test_returns_parsed_model(self, monkeypatch) -> None:
-        client = self._client(monkeypatch)
         expected = ScoreResult(score_percent=90, covered_points=["a"])
-        monkeypatch.setattr(client, "_get_structured_chain", lambda schema: _FakeChain(expected))
+        client, model = self._client(monkeypatch, _FakeChain(expected))
 
         async def run():
             return await client.generate_structured(
@@ -173,15 +218,15 @@ class TestGenerateStructured:
         result = asyncio.run(run())
         assert result is expected
         assert result.score_percent == 90
+        assert model.schema is ScoreResult
+        assert model.method == "json_schema"
 
     def test_returns_none_on_chain_failure(self, monkeypatch) -> None:
-        client = self._client(monkeypatch)
-
         class BrokenChain:
             async def ainvoke(self, messages):
                 raise RuntimeError("no model")
 
-        monkeypatch.setattr(client, "_get_structured_chain", lambda schema: BrokenChain())
+        client, _ = self._client(monkeypatch, BrokenChain())
 
         async def run():
             return await client.generate_structured(
@@ -228,7 +273,6 @@ class TestScoreFreeAnswerStructured:
             pass_threshold=50,
             max_expl_len=600,
             metadata={"feature": "sobes", "session_id": "sX"},
-            use_structured=True,
         ))
         assert result[0] == 60
         assert result[1] is True
@@ -238,48 +282,32 @@ class TestScoreFreeAnswerStructured:
         assert sc["kwargs"]["tags"] == ["scoring"]
         assert sc["kwargs"]["metadata"]["session_id"] == "sX"
 
-    def test_fallback_when_structured_none(self) -> None:
-        llm = _SpyLLM(structured=None, text=json.dumps({
-            "score_percent": 40,
-            "covered_points": ["x"],
-            "missed_points": [],
-            "techlead_explanation": "Слабо.",
-        }))
-        async def run():
-            return await score_free_answer(
-                llm,
-                question_text="q",
-                reference_answer="r",
-                user_answer="a",
-                pass_threshold=50,
-                max_expl_len=600,
-                use_structured=True,
-            )
-        result = asyncio.run(run())
-        assert result[0] == 40
+    def test_degrades_when_structured_returns_none(self) -> None:
+        llm = _SpyLLM(structured=None)
+        result = asyncio.run(score_free_answer(
+            llm,
+            question_text="q",
+            reference_answer="r",
+            user_answer="a",
+            pass_threshold=50,
+            max_expl_len=600,
+        ))
+        assert result[0] == 0
         assert result[1] is False
-        assert len(llm.generate_calls) == 1
-        assert llm.generate_calls[0]["kwargs"]["format"] == "json"
+        assert llm.generate_calls == []
+        assert len(llm.structured_calls) == 1
 
-    def test_legacy_without_use_structured_still_has_format_json(self) -> None:
-        llm = _SpyLLM(text=json.dumps({
-            "score_percent": 70,
-            "covered_points": [],
-            "missed_points": [],
-            "techlead_explanation": "Ок.",
-        }))
-        async def run():
-            return await score_free_answer(
-                llm,
-                question_text="q",
-                reference_answer="r",
-                user_answer="a",
-                pass_threshold=50,
-                max_expl_len=600,
-            )
-        result = asyncio.run(run())
-        assert result[0] == 70
-        assert llm.generate_calls[0]["kwargs"]["format"] == "json"
+    def test_decline_short_circuits_llm(self) -> None:
+        llm = _SpyLLM(structured=ScoreResult(score_percent=90))
+        result = asyncio.run(score_free_answer(
+            llm,
+            question_text="q",
+            reference_answer="r",
+            user_answer="не знаю",
+            pass_threshold=50,
+            max_expl_len=600,
+        ))
+        assert result[0] == 0
         assert llm.structured_calls == []
 
 
@@ -322,7 +350,6 @@ class TestScoreStepStructured:
                 max_tokens=800,
                 max_expl_len=600,
                 session_id="sess",
-                use_structured=True,
             )
         res = asyncio.run(run())
         assert res.score_percent == 90
@@ -330,14 +357,8 @@ class TestScoreStepStructured:
         assert llm.structured_calls[0]["schema"] is DesignScore
         assert llm.structured_calls[0]["kwargs"]["tags"] == ["scoring"]
 
-    def test_fallback_on_invalid_structured(self) -> None:
-        llm = _SpyLLM(structured=None, text=json.dumps({
-            "score_percent": 80,
-            "rubric": {"reqs": 80, "arch": 0, "data": 0, "scale": 0, "tradeoffs": 0},
-            "covered_points": [],
-            "missed_points": [],
-            "techlead_explanation": "Норм.",
-        }))
+    def test_retries_three_times_then_degrades(self) -> None:
+        llm = _SpyLLM(structured=None)
         async def run():
             return await score_step(
                 llm,
@@ -349,12 +370,32 @@ class TestScoreStepStructured:
                 hint_penalty=0,
                 max_tokens=800,
                 max_expl_len=600,
-                use_structured=True,
+            )
+        res = asyncio.run(run())
+        assert res.score_percent == 0
+        assert len(llm.structured_calls) == 3
+        assert llm.generate_calls == []
+
+    def test_hint_penalty_applied(self) -> None:
+        llm = _SpyLLM(structured=DesignScore(
+            score_percent=90,
+            rubric={"reqs": 90, "arch": 0, "data": 0, "scale": 0, "tradeoffs": 0},
+            techlead_explanation="Хорошо.",
+        ))
+        async def run():
+            return await score_step(
+                llm,
+                scenario=self._scenario(),
+                step=self._scenario().steps[0],
+                user_answer="Ответ",
+                history=[],
+                hints_used=["s1"],
+                hint_penalty=10,
+                max_tokens=800,
+                max_expl_len=600,
             )
         res = asyncio.run(run())
         assert res.score_percent == 80
-        assert len(llm.generate_calls) == 1
-        assert llm.generate_calls[0]["kwargs"]["format"] == "json"
 
 
 class TestClassifyBatchStructured:
@@ -362,15 +403,14 @@ class TestClassifyBatchStructured:
         return [InterviewQA(number=1, question="Q1", answer="A1")]
 
     def test_structured_path(self) -> None:
-        llm = _SpyLLM(structured=[
+        llm = _SpyLLM(structured=ClassificationBatch(items=[
             ClassificationRow(topic="python", level="junior", difficulty_score=0.4),
-        ])
+        ]))
         async def run():
             return await classify_batch(
                 llm,
                 self._items(),
                 topics=["python", "db"],
-                use_structured=True,
             )
         out = asyncio.run(run())
         assert len(out) == 1
@@ -381,21 +421,23 @@ class TestClassifyBatchStructured:
         assert llm.structured_calls[0]["schema"] is ClassificationBatch
 
     def test_unknown_topic_falls_to_other(self) -> None:
-        llm = _SpyLLM(structured=[
+        llm = _SpyLLM(structured=ClassificationBatch(items=[
             ClassificationRow(topic="quantum", level="middle", difficulty_score=0.5),
-        ])
+        ]))
         async def run():
-            return await classify_batch(llm, self._items(), topics=["python"], use_structured=True)
+            return await classify_batch(llm, self._items(), topics=["python"])
         out = asyncio.run(run())
         assert out[0].topic == "other"
 
-    def test_legacy_path(self) -> None:
-        llm = _SpyLLM(text=json.dumps([{"topic": "db", "level": "middle", "difficulty_score": 0.6}]))
+    def test_degrades_when_structured_returns_none(self) -> None:
+        llm = _SpyLLM(structured=None)
         async def run():
             return await classify_batch(llm, self._items(), topics=["python", "db"])
         out = asyncio.run(run())
-        assert out[0].topic == "db"
-        assert llm.generate_calls[0]["kwargs"]["format"] == "json"
+        assert out[0].topic == "other"
+        assert out[0].level == "middle"
+        assert out[0].difficulty_score == 0.5
+        assert llm.generate_calls == []
 
 
 # --- Сценарий 3: chunk_text через RecursiveCharacterTextSplitter -------------

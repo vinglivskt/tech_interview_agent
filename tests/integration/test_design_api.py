@@ -1,8 +1,8 @@
-import json
 from contextlib import asynccontextmanager
 
 import pytest
 from fastapi.testclient import TestClient
+from src.core.structured import DesignScore
 from src.db.repository import DesignScenariosRepository
 
 from backend.src.main import app
@@ -27,18 +27,16 @@ class DummyLLM:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def generate(self, messages, **kwargs):
+    async def generate_structured(self, messages, *, schema, **kwargs):
         self.calls += 1
         if self.calls == 1:
-            return "not json"
-        return json.dumps(
-            {
-                "score_percent": 80,
-                "rubric": {"reqs": 80, "arch": 80, "data": 80, "scale": 80, "tradeoffs": 80},
-                "covered_points": ["ключевой пункт"],
-                "missed_points": ["одна деталь"],
-                "techlead_explanation": "Корректное решение.",
-            }
+            return None  # имитируем невалидный structured-ответ → retry
+        return DesignScore(
+            score_percent=80,
+            rubric={"reqs": 80, "arch": 80, "data": 80, "scale": 80, "tradeoffs": 80},
+            covered_points=["ключевой пункт"],
+            missed_points=["одна деталь"],
+            techlead_explanation="Корректное решение.",
         )
 
 
@@ -160,7 +158,7 @@ def test_design_config_and_happy_path_with_hint_penalty(client):
     )
     assert answer.status_code == 200
     assert answer.json()["score_percent"] == 70  # 80 от LLM минус штраф за подсказку
-    assert client.app.state.llm.calls == 2  # невалидный JSON был повторён
+    assert client.app.state.llm.calls == 2  # None от structured output был повторён
 
     results = client.get(f"/api/design/results/{session_id}")
     assert results.status_code == 200
