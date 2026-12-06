@@ -8,9 +8,9 @@ from src.features.design.domain.graph import (
     build_design_graph,
     create_design_checkpointer,
     format_step_info,
-    parse_score,
     score_step,
 )
+from src.core.structured import DesignScore
 from src.features.design.domain.scenarios import Scenario, Step
 
 
@@ -64,9 +64,9 @@ class OkLLM:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def generate(self, messages, **kwargs):
+    async def generate_structured(self, messages, *, schema, **kwargs):
         self.calls += 1
-        return json.dumps(
+        return schema.model_validate(
             {
                 "score_percent": 90,
                 "rubric": {"reqs": 90, "arch": 0, "data": 0, "scale": 0, "tradeoffs": 0},
@@ -78,16 +78,16 @@ class OkLLM:
 
 
 class BadThenGoodLLM:
-    """Первый вызов — невалидный JSON, второй — валидный (проверка ретрая)."""
+    """Первый вызов — None (невалидный structured), второй — валидный (проверка ретрая)."""
 
     def __init__(self) -> None:
         self.calls = 0
 
-    async def generate(self, messages, **kwargs):
+    async def generate_structured(self, messages, *, schema, **kwargs):
         self.calls += 1
         if self.calls == 1:
-            return "not json"
-        return json.dumps(
+            return None
+        return schema.model_validate(
             {
                 "score_percent": 80,
                 "rubric": {"reqs": 80, "arch": 80, "data": 80, "scale": 80, "tradeoffs": 80},
@@ -114,27 +114,32 @@ def test_format_step_info_non_first():
     assert "Хорошо, зафиксируем эти допущения" in info["prompt"]
 
 
-def test_parse_score_valid():
-    text = json.dumps(
+def test_design_score_model_validates_and_clamps():
+    score = DesignScore.model_validate(
         {
-            "score_percent": 75,
+            "score_percent": 175,
             "rubric": {"reqs": 75, "arch": 70, "data": 60, "scale": 80, "tradeoffs": 50},
             "covered_points": ["req A", "arch HLA"],
             "missed_points": ["retry"],
-            "techlead_explanation": "Хороший вариант.",
+            "techlead_explanation": "  Хороший вариант.  ",
         }
     )
-    score, rubric, covered, missed, expl = parse_score(text, 600)
-    assert score == 75
+    pct, rubric, covered, missed, expl = score.to_scoring_tuple(600)
+    assert pct == 100
     assert set(rubric) == {"reqs", "arch", "data", "scale", "tradeoffs"}
     assert covered == ["req A", "arch HLA"]
     assert missed == ["retry"]
     assert expl == "Хороший вариант."
 
 
-def test_parse_score_invalid_missing_keys():
-    with pytest.raises(ValueError):
-        parse_score('{"score_percent": 50}', 600)
+def test_design_score_missing_keys_uses_defaults():
+    score = DesignScore.model_validate({"score_percent": 50})
+    pct, rubric, covered, missed, expl = score.to_scoring_tuple(600)
+    assert pct == 50
+    assert rubric == {}
+    assert covered == []
+    assert missed == []
+    assert expl == ""
 
 
 async def _score_ok() -> None:

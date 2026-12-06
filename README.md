@@ -66,6 +66,28 @@ docker compose watch
 | **uv** | Python-зависимости/запуск бэкенда | Хост (для локальной разработки) |
 | **Node.js 22+** | Фронтенд | Хост или контейнер |
 
+---
+
+## Тесты и покрытие
+
+```bash
+# Все тесты
+make test
+
+# Единый отчёт покрытия (backend + frontend)
+make coverage
+```
+
+После `make coverage` откройте `report/index.html` — это единая точка входа с ссылками на:
+- `report/backend/index.html` (pytest-cov, `backend/src`);
+- `report/frontend/index.html` (Vitest coverage-v8, `frontend/src`).
+
+Отдельно:
+```bash
+make coverage-backend
+make coverage-frontend
+```
+
 ### Установка Ollama
 
 ```bash
